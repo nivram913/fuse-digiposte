@@ -1,81 +1,320 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <signal.h>
 #include <json-c/json.h>
 #ifdef USE_APPARMOR
 #include <sys/apparmor.h>
 #endif
 #include "digiposte_api.h"
 
-static int read_fd, write_fd;
+static int read_fd = -1, write_fd = -1;
+
+/*
+Write the whole buffer to the API subsystem
+Return 0 on success, -1 otherwise
+*/
+static int write_all(const char *buf, size_t len)
+{
+    ssize_t r;
+
+    while (len > 0) {
+        r = write(write_fd, buf, len);
+        if (r == -1) {
+            if (errno == EINTR) continue;
+            perror("write()");
+            return -1;
+        }
+        buf += r;
+        len -= r;
+    }
+
+    return 0;
+}
+
+/*
+Send a request to the API subsystem
+Fields are separated by '\0' and the request is terminated by '\n'
+Return 0 on success, -1 otherwise
+*/
+static int send_request(const char *fields[], int nb_fields)
+{
+    char *req;
+    size_t len = 0, field_len;
+    int i, r;
+
+    for (i=0; i<nb_fields; i++) len += strlen(fields[i]) + 1;
+
+    req = malloc(len);
+    if (req == NULL) {
+        perror("malloc()");
+        return -1;
+    }
+
+    len = 0;
+    for (i=0; i<nb_fields; i++) {
+        field_len = strlen(fields[i]);
+        memcpy(req+len, fields[i], field_len);
+        len += field_len;
+        req[len++] = (i == nb_fields-1) ? '\n' : '\0';
+    }
+
+    r = write_all(req, len);
+    free(req);
+
+    return r;
+}
+
+/*
+Read one response from the API subsystem: everything up to and including the
+terminating '\0', however many reads it takes
+Return a newly allocated string, or NULL on error or if the subsystem exited
+*/
+static char* read_response()
+{
+    char *buf, *tmp;
+    size_t allocated = BUF_SIZE, len = 0;
+    ssize_t r;
+
+    buf = malloc(allocated);
+    if (buf == NULL) {
+        perror("malloc()");
+        return NULL;
+    }
+
+    for (;;) {
+        if (allocated - len < CHUNK_SIZE) {
+            tmp = realloc(buf, allocated*2);
+            if (tmp == NULL) {
+                perror("realloc()");
+                free(buf);
+                return NULL;
+            }
+            buf = tmp;
+            allocated *= 2;
+        }
+
+        r = read(read_fd, buf+len, CHUNK_SIZE);
+        if (r == -1) {
+            if (errno == EINTR) continue;
+            perror("read()");
+            free(buf);
+            return NULL;
+        }
+        if (r == 0) {
+            fputs("API subsystem closed the pipe\n", stderr);
+            free(buf);
+            return NULL;
+        }
+
+        len += r;
+        if (buf[len-1] == '\0') return buf;
+    }
+}
+
+static int is_error(const char *resp)
+{
+    if (strcmp(resp, "err") == 0) {
+        fputs("API returned an error\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+
+/*
+Send a request and expect "OK" as response
+Return 0 on success, -1 otherwise
+*/
+static int request_ok(const char *fields[], int nb_fields)
+{
+    char *resp;
+    int r = 0;
+
+    if (send_request(fields, nb_fields) == -1) return -1;
+    resp = read_response();
+    if (resp == NULL) return -1;
+
+    if (is_error(resp)) r = -1;
+    else if (strcmp(resp, "OK") != 0) {
+        fputs("API returned an unexpected response\n", stderr);
+        r = -1;
+    }
+
+    free(resp);
+    return r;
+}
+
+/*
+Send a request and expect a 32 characters object id as response
+Return 0 on success, -1 otherwise
+*/
+static int request_id(const char *fields[], int nb_fields, char *new_id)
+{
+    char *resp;
+    int r = 0;
+
+    if (send_request(fields, nb_fields) == -1) return -1;
+    resp = read_response();
+    if (resp == NULL) return -1;
+
+    if (is_error(resp)) r = -1;
+    else if (strlen(resp) != 32) {
+        fputs("API returned an unexpected id\n", stderr);
+        r = -1;
+    }
+    else memcpy(new_id, resp, 32);
+
+    free(resp);
+    return r;
+}
+
+/*
+Request a JSON document
+Return the parsed object or NULL on error
+*/
+static json_object* request_json(const char *fields[], int nb_fields)
+{
+    char *resp;
+    json_object *root;
+
+    if (send_request(fields, nb_fields) == -1) return NULL;
+    resp = read_response();
+    if (resp == NULL) return NULL;
+
+    if (is_error(resp)) {
+        free(resp);
+        return NULL;
+    }
+
+    root = json_tokener_parse(resp);
+    if (root == NULL) fputs("json_tokener_parse(): error\n", stderr);
+
+    free(resp);
+    return root;
+}
+
+/*
+Object ids are stored as 32 chars without terminator: make a C string of one
+The root folder has no remote id: give an empty string for it (or for NULL)
+*/
+static void id_to_str(char str[33], const char *id)
+{
+    if (id == NULL || id[0] == 'r') {
+        str[0] = '\0';
+        return;
+    }
+    memcpy(str, id, 32);
+    str[32] = '\0';
+}
+
+/*
+Return the string value of a JSON object's id if it is a valid 32 chars id,
+NULL otherwise
+*/
+static const char* json_id(json_object *obj)
+{
+    const char *id;
+
+    id = json_object_get_string(json_object_object_get(obj, "id"));
+    if (id == NULL || strlen(id) != 32) {
+        fputs("API returned an object with an invalid id, skipping it\n", stderr);
+        return NULL;
+    }
+    return id;
+}
 
 int init_api()
 {
     int cts_pipe[2], stc_pipe[2], child;
-    char args_read_fd[4], args_write_fd[4];
-    char buf[6];
-    
-    if (pipe(cts_pipe) == -1 || pipe(stc_pipe) == -1) {
+    char args_read_fd[16], args_write_fd[16];
+    char *resp;
+
+    if (pipe(cts_pipe) == -1) {
         perror("pipe()");
         return -1;
     }
-    
+    if (pipe(stc_pipe) == -1) {
+        perror("pipe()");
+        close(cts_pipe[0]);
+        close(cts_pipe[1]);
+        return -1;
+    }
+
     child = fork();
     if (child == -1) {
         perror("fork()");
+        close(cts_pipe[0]);
+        close(cts_pipe[1]);
+        close(stc_pipe[0]);
+        close(stc_pipe[1]);
         return -1;
     }
     else if (child == 0) {
 #ifdef USE_APPARMOR
         if (aa_change_onexec("fuse-digiposte//api-subsystem") == -1) {
             perror("aa_change_onexec()");
-            exit(-errno);
+            _exit(1);
         }
 #endif
-        
+
         close(stc_pipe[0]);
         close(cts_pipe[1]);
-        
-        snprintf(args_read_fd, 4, "%d", cts_pipe[0]);
-        snprintf(args_write_fd, 4, "%d", stc_pipe[1]);
-        
+
+        snprintf(args_read_fd, sizeof(args_read_fd), "%d", cts_pipe[0]);
+        snprintf(args_write_fd, sizeof(args_write_fd), "%d", stc_pipe[1]);
+
         execlp("python3", "python3", DGP_API_SUBSYSTEM, "--server", args_read_fd, args_write_fd, NULL);
         perror("execlp()");
-        exit(-errno);
+        _exit(1);
     }
-    
+
     close(stc_pipe[1]);
     close(cts_pipe[0]);
-    
+
     read_fd = stc_pipe[0];
     write_fd = cts_pipe[1];
-    
-    if (read(read_fd, buf, 6) == -1) {
-        perror("read()");
+
+    /* If the subsystem dies, report errors instead of being killed by SIGPIPE */
+    signal(SIGPIPE, SIG_IGN);
+
+    resp = read_response();
+    if (resp == NULL || strcmp(resp, "ready") != 0) {
+        fputs("API subsystem failed to start\n", stderr);
+        free(resp);
+        free_api();
         return -1;
     }
-    
+    free(resp);
+
     return 0;
 }
 
 void free_api()
 {
-    close(read_fd);
-    close(write_fd);
+    if (read_fd != -1) close(read_fd);
+    if (write_fd != -1) close(write_fd);
+    read_fd = write_fd = -1;
 }
 
 static void construct_folder_rec(c_folder *folder, json_object *root)
 {
     int n, i;
-    json_object *j_folders, *tmp, *field_id, *field_name, *field_location;
+    json_object *j_folders, *tmp;
+    const char *id, *name, *location;
     c_folder *new;
 
     j_folders = json_object_object_get(root, "folders");
     n = json_object_array_length(j_folders);
     for (i=0; i<n; i++) {
         tmp = json_object_array_get_idx(j_folders, i);
-        field_id = json_object_object_get(tmp, "id");
-        field_name = json_object_object_get(tmp, "name");
-        field_location = json_object_object_get(tmp, "location");
-        if (strncmp(json_object_get_string(field_location), "TRASH", 6) != 0)
-            new = add_folder(folder, json_object_get_string(field_id), json_object_get_string(field_name));
+        location = json_object_get_string(json_object_object_get(tmp, "location"));
+        if (location != NULL && strcmp(location, "TRASH") == 0) continue;
+
+        id = json_id(tmp);
+        name = json_object_get_string(json_object_object_get(tmp, "name"));
+        if (id == NULL || name == NULL) continue;
+
+        new = add_folder(folder, id, name);
+        if (new == NULL) continue;
 
         construct_folder_rec(new, tmp);
     }
@@ -85,425 +324,101 @@ c_folder* get_folders()
 {
     c_folder *folder;
     json_object *root;
-    resp_stuct *rs;
-    char *tmp;
-    int r;
+    const char *fields[] = {"get_folders_tree"};
 
-    rs = malloc(sizeof(resp_stuct));
-    if (rs == NULL) {
-        perror("malloc()");
-        return NULL;
-    }
-    rs->ptr = malloc(BUF_SIZE*sizeof(char));
-    if (rs->ptr == NULL) {
-        perror("malloc()");
-        free(rs);
-        return NULL;
-    }
-    rs->response_actual_size = 0;
-    rs->response_allocated_size = BUF_SIZE;
-    
-    r = write(write_fd, "get_folders_tree\n", 17);
-    if (r != 17) {
-        perror("write()");
-        free(rs->ptr);
-        free(rs);
-        return NULL;
-    }
-    
-    do {
-        r = read(read_fd, rs->ptr + rs->response_actual_size, CHUNK_SIZE);
-        if (r == -1) {
-            perror("read()");
-            free(rs->ptr);
-            free(rs);
-            return NULL;
-        }
-        
-        rs->response_actual_size += r;
-        if (rs->ptr[rs->response_actual_size-1] == '\0') break;
-        
-        if (r == CHUNK_SIZE && rs->response_allocated_size <= rs->response_actual_size + CHUNK_SIZE) {
-            tmp = realloc(rs->ptr, rs->response_actual_size + CHUNK_SIZE*2);
-            if (tmp == NULL) {
-                perror("realloc()");
-                free(rs->ptr);
-                free(rs);
-                return NULL;
-            }
-            rs->ptr = tmp;
-            rs->response_allocated_size = rs->response_actual_size + CHUNK_SIZE*2;
-        }
-    } while (r == CHUNK_SIZE);
-    
-    if (rs->ptr[0] == 'e' && rs->ptr[1] == 'r' && rs->ptr[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        free(rs->ptr);
-        free(rs);
-        return NULL;
-    }
-
-    root = json_tokener_parse(rs->ptr);
-    if (root == NULL) {
-        fputs("json_tokener_parse(): error\n", stderr);
-        free(rs->ptr);
-        free(rs);
-        return NULL;
-    }
+    root = request_json(fields, 1);
+    if (root == NULL) return NULL;
 
     folder = add_folder(NULL, "root-000000000000000000000000000", NULL);
-    if (folder == NULL) {
-        free(rs->ptr);
-        free(rs);
-        return NULL;
-    }
-
-    construct_folder_rec(folder, root);
+    if (folder != NULL) construct_folder_rec(folder, root);
 
     json_object_put(root);
-    free(rs->ptr);
-    free(rs);
 
     return folder;
 }
 
 int get_folder_content(c_folder *folder)
 {
-    json_object *root, *j_file, *field_id, *field_name, *field_size, *tmp;
-    resp_stuct *rs;
-    char req[64], *tmp_ptr;
-    int r, i, n;
+    json_object *root, *j_file, *tmp;
+    const char *id, *name;
+    char folder_id[33];
+    const char *fields[] = {"get_folder_content", folder_id};
+    int i, n;
 
-    rs = malloc(sizeof(resp_stuct));
-    if (rs == NULL) {
-        perror("malloc()");
-        return -1;
-    }
-    rs->ptr = malloc(BUF_SIZE*sizeof(char));
-    if (rs->ptr == NULL) {
-        perror("malloc()");
-        free(rs);
-        return -1;
-    }
-    rs->response_actual_size = 0;
-    rs->response_allocated_size = BUF_SIZE;
-    
-    if (folder->id[0] == 'r') {
-        memcpy(req, "get_folder_content", 19);
-        req[19] = '\n';
-        i = 20;
-    }
-    else {
-        memcpy(req, "get_folder_content", 19);
-        memcpy(req+19, folder->id, 32);
-        req[51] = '\n';
-        i = 52;
-    }
-    
-    r = write(write_fd, req, i);
-    if (r != i) {
-        perror("write()");
-        free(rs->ptr);
-        free(rs);
-        return -1;
-    }
-    
-    do {
-        r = read(read_fd, rs->ptr + rs->response_actual_size, CHUNK_SIZE);
-        if (r == -1) {
-            perror("read()");
-            free(rs->ptr);
-            free(rs);
-            return -1;
-        }
-        
-        rs->response_actual_size += r;
-        if (rs->ptr[rs->response_actual_size-1] == '\0') break;
-        
-        if (r == CHUNK_SIZE && rs->response_allocated_size <= rs->response_actual_size + CHUNK_SIZE) {
-            tmp_ptr = realloc(rs->ptr, rs->response_actual_size + CHUNK_SIZE*2);
-            if (tmp_ptr == NULL) {
-                perror("realloc()");
-                free(rs->ptr);
-                free(rs);
-                return -1;
-            }
-            rs->ptr = tmp_ptr;
-            rs->response_allocated_size = rs->response_actual_size + CHUNK_SIZE*2;
-        }
-    } while (r == CHUNK_SIZE);
-    
-    if (rs->ptr[0] == 'e' && rs->ptr[1] == 'r' && rs->ptr[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        free(rs->ptr);
-        free(rs);
-        return -1;
-    }
+    id_to_str(folder_id, folder->id);
 
-    root = json_tokener_parse(rs->ptr);
-    if (root == NULL) {
-        fputs("json_tokener_parse(): error\n", stderr);
-        free(rs->ptr);
-        free(rs);
-        return -1;
-    }
+    root = request_json(fields, 2);
+    if (root == NULL) return -1;
 
     j_file = json_object_object_get(root, "documents");
     n = json_object_array_length(j_file);
     for (i=0; i<n; i++) {
         tmp = json_object_array_get_idx(j_file, i);
-        field_id = json_object_object_get(tmp, "id");
-        field_name = json_object_object_get(tmp, "filename");
-        field_size = json_object_object_get(tmp, "size");
-        add_file(folder, json_object_get_string(field_id), json_object_get_string(field_name), json_object_get_int(field_size));
+        id = json_id(tmp);
+        name = json_object_get_string(json_object_object_get(tmp, "filename"));
+        if (id == NULL || name == NULL) continue;
+        add_file(folder, id, name, (size_t)json_object_get_int64(json_object_object_get(tmp, "size")));
     }
 
     folder->files_loaded = 1;
 
     json_object_put(root);
-    free(rs->ptr);
-    free(rs);
 
     return 0;
 }
 
 int get_file(const c_file *file, const char *dest_path)
 {
-    char req[128], resp[4];
-    int r, len;
-    
-    memcpy(req, "get_file", 9);
-    memcpy(req+9, file->id, 32);
-    req[41] = '\0';
-    len = strlen(dest_path);
-    memcpy(req+42, dest_path, len);
-    req[42+len] = '\n';
-    
-    r = write(write_fd, req, len+43);
-    if (r != len+43) {
-        perror("write()");
-        return -1;
-    }
-    
-    r = read(read_fd, resp, 4);
-    if (r == -1) {
-        perror("read()");
-        return -1;
-    }
-    
-    if (resp[0] == 'e' && resp[1] == 'r' && resp[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        return -1;
-    }
-    if (resp[0] != 'O' || resp[1] != 'K') {
-        fputs("API returned an unexpected error\n", stderr);
-        return -1;
-    }
+    char file_id[33];
+    const char *fields[] = {"get_file", file_id, dest_path};
 
-    return 0;
+    id_to_str(file_id, file->id);
+    return request_ok(fields, 3);
 }
 
 int create_folder(const char *name, const char *parent_id, char *new_id)
 {
-    char req[512], resp[33];
-    int r, i, name_len;
-    
-    memcpy(req, "create_folder", 14);
-    name_len = strlen(name);
-    memcpy(req+14, name, name_len+1);
-    if (parent_id[0] == 'r') {
-        i = 15;
-    }
-    else {
-        memcpy(req+15+name_len, parent_id, 32);
-        i = 47;
-    }
-    req[name_len+i] = '\n';
-    
-    r = write(write_fd, req, name_len+i+1);
-    if (r != name_len+i+1) {
-        perror("write()");
-        return -1;
-    }
-    
-    r = read(read_fd, resp, 33);
-    if (r == -1) {
-        perror("read()");
-        return -1;
-    }
-    
-    if (resp[0] == 'e' && resp[1] == 'r' && resp[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        return -1;
-    }
-    
-    memcpy(new_id, resp, 32);
+    char parent[33];
+    const char *fields[] = {"create_folder", name, parent};
 
-    return 0;
+    id_to_str(parent, parent_id);
+    return request_id(fields, 3, new_id);
 }
 
 int rename_object(const char *id, const char *new_name, const char is_file)
 {
-    int r, name_len;
-    char req[512], resp[4];
-    
-    memcpy(req, "rename_object", 14);
-    if (is_file) req[14] = '1';
-    else req[14] = '0';
-    req[15] = '\0';
-    memcpy(req+16, id, 32);
-    req[48] = '\0';
-    name_len = strlen(new_name);
-    memcpy(req+49, new_name, name_len);
-    req[name_len+49] = '\n';
-    
-    r = write(write_fd, req, name_len+50);
-    if (r != name_len+50) {
-        perror("write()");
-        return -1;
-    }
-    
-    r = read(read_fd, resp, 4);
-    if (r == -1) {
-        perror("read()");
-        return -1;
-    }
-    
-    if (resp[0] == 'e' && resp[1] == 'r' && resp[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        return -1;
-    }
-    if (resp[0] != 'O' || resp[1] != 'K') {
-        fputs("API returned an unexpected error\n", stderr);
-        return -1;
-    }
+    char object_id[33];
+    const char *fields[] = {"rename_object", is_file ? "1" : "0", object_id, new_name};
 
-    return 0;
+    id_to_str(object_id, id);
+    return request_ok(fields, 4);
 }
 
 int delete_object(const char *id, const char is_file)
 {
-    int r;
-    char req[128], resp[4];
-    
-    memcpy(req, "delete_object", 14);
-    if (is_file) req[14] = '1';
-    else req[14] = '0';
-    req[15] = '\0';
-    memcpy(req+16, id, 32);
-    req[48] = '\n';
-    
-    r = write(write_fd, req, 49);
-    if (r != 49) {
-        perror("write()");
-        return -1;
-    }
+    char object_id[33];
+    const char *fields[] = {"delete_object", is_file ? "1" : "0", object_id};
 
-    r = read(read_fd, resp, 4);
-    if (r == -1) {
-        perror("read()");
-        return -1;
-    }
-    
-    if (resp[0] == 'e' && resp[1] == 'r' && resp[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        return -1;
-    }
-    if (resp[0] != 'O' || resp[1] != 'K') {
-        fputs("API returned an unexpected error\n", stderr);
-        return -1;
-    }
-
-    return 0;
+    id_to_str(object_id, id);
+    return request_ok(fields, 3);
 }
 
 int move_object(const char *id, const char *to_folder_id, const char is_file)
 {
-    int r, i;
-    char req[128], resp[4];
-    
-    memcpy(req, "move_object", 12);
-    if (is_file) req[12] = '1';
-    else req[12] = '0';
-    req[13] = '\0';
-    memcpy(req+14, id, 32);
-    req[46] = '\0';
-    if (to_folder_id[0] == 'r') {
-        req[47] = '\n';
-        i = 48;
-    }
-    else {
-        memcpy(req+47, to_folder_id, 32);
-        req[79] = '\n';
-        i = 80;
-    }
-    
-    r = write(write_fd, req, i);
-    if (r != i) {
-        perror("write()");
-        return -1;
-    }
-    
-    r = read(read_fd, resp, 4);
-    if (r == -1) {
-        perror("read()");
-        return -1;
-    }
-    
-    if (resp[0] == 'e' && resp[1] == 'r' && resp[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        return -1;
-    }
-    if (resp[0] != 'O' || resp[1] != 'K') {
-        fputs("API returned an unexpected error\n", stderr);
-        return -1;
-    }
+    char object_id[33], dest_id[33];
+    const char *fields[] = {"move_object", is_file ? "1" : "0", object_id, dest_id};
 
-    return 0;
+    id_to_str(object_id, id);
+    id_to_str(dest_id, to_folder_id);
+    return request_ok(fields, 4);
 }
 
 int upload_file(const c_file *file, const char *to_folder_id, char *new_id)
 {
-    int r, len, i;
-    char req[512], resp[33];
-    
-    memcpy(req, "upload_file", 12);
-    if (to_folder_id[0] == 'r') {
-        req[12] = '\0';
-        i = 13;
-    }
-    else {
-        memcpy(req+12, to_folder_id, 32);
-        req[44] = '\0';
-        i = 45;
-    }
-    len = strlen(file->cache_path);
-    memcpy(req+i, file->cache_path, len+1);
-    i += len+1;
-    len = strlen(file->name);
-    memcpy(req+i, file->name, len+1);
-    i += len+1;
-    snprintf(req+i, 10, "%ld\n", file->size);
-    i += strlen(req+i);
-    
-    r = write(write_fd, req, i);
-    if (r != i) {
-        perror("write()");
-        return -1;
-    }
-    
-    r = read(read_fd, resp, 33);
-    if (r == -1) {
-        perror("read()");
-        return -1;
-    }
-    
-    if (resp[0] == 'e' && resp[1] == 'r' && resp[2] == 'r') {
-        fputs("API returned an error\n", stderr);
-        return -1;
-    }
-    
-    memcpy(new_id, resp, 32);
+    char dest_id[33], size[32];
+    const char *fields[] = {"upload_file", dest_id, file->cache_path, file->name, size};
 
-    return 0;
+    id_to_str(dest_id, to_folder_id);
+    snprintf(size, sizeof(size), "%zu", file->size);
+    return request_id(fields, 5, new_id);
 }
