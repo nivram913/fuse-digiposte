@@ -7,6 +7,7 @@ import requests
 import webview
 import threading
 import time
+from urllib.parse import quote
 
 class AuthAPI:
     def __init__(self):
@@ -142,15 +143,15 @@ class DigiposteAPI():
         
         try:
             return resp.json()["id"]
-        except requests.JSONDecodeError as e:
+        except (ValueError, KeyError, TypeError) as e:
             print(e)
             return "err"
     
     def rename_object(self, object_id, new_name, is_file):
         if is_file:
-            url = "https://api.digiposte.fr/api/v3/document/{}/rename/{}".format(object_id, new_name)
+            url = "https://api.digiposte.fr/api/v3/document/{}/rename/{}".format(object_id, quote(new_name, safe=""))
         else:
-            url = "https://api.digiposte.fr/api/v3/folder/{}/rename/{}".format(object_id, new_name)
+            url = "https://api.digiposte.fr/api/v3/folder/{}/rename/{}".format(object_id, quote(new_name, safe=""))
         
         try:
             resp = self._session.put(url, allow_redirects=False)
@@ -213,27 +214,27 @@ class DigiposteAPI():
             print(e)
             return "err"
         
-        if dest_folder_id is None:
-            payload = {"archive_size": size, "archive": (name, f), "health_document": False, "title": name}
-        else:
-            payload = {"archive_size": size, "archive": (name, f), "health_document": False, "title": name, "folder_id": dest_folder_id}
-        
-        try:
-            resp = self._session.post("https://api.digiposte.fr/api/v3/document", files=payload, allow_redirects=False)
-        except requests.Timeout:
-            return "err"
-        except (requests.RequestException, requests.ConnectionError, requests.TooManyRedirects) as e:
-            print(e)
-            return "err"
+        with f:
+            if dest_folder_id is None:
+                payload = {"archive_size": size, "archive": (name, f), "health_document": False, "title": name}
+            else:
+                payload = {"archive_size": size, "archive": (name, f), "health_document": False, "title": name, "folder_id": dest_folder_id}
+            
+            try:
+                resp = self._session.post("https://api.digiposte.fr/api/v3/document", files=payload, allow_redirects=False)
+            except requests.Timeout:
+                return "err"
+            except (requests.RequestException, requests.ConnectionError, requests.TooManyRedirects) as e:
+                print(e)
+                return "err"
         
         if resp.status_code != 200:
             print("upload_file() HTTP error code:", resp.status_code)
             return "err"
         
-        f.close()
         try:
             return resp.json()["id"]
-        except requests.JSONDecodeError as e:
+        except (ValueError, KeyError, TypeError) as e:
             print(e)
             return "err"
 
@@ -290,61 +291,66 @@ if __name__ == "__main__":
         
         buffer = read_f.readline()
         while buffer != b"":
-            com = buffer[:-1].split(b'\0')
-            if com[0] == b"get_folders_tree":
-                tree = dgp_api.get_folders_tree()
-                os.write(write_fd, tree.encode() + b'\0')
+            try:
+                com = buffer[:-1].split(b'\0')
+                if com[0] == b"get_folders_tree":
+                    tree = dgp_api.get_folders_tree()
+                    os.write(write_fd, tree.encode() + b'\0')
             
-            elif com[0] == b"get_folder_content":
-                content = dgp_api.get_folder_content(com[1].decode())
-                os.write(write_fd, content.encode() + b'\0')
+                elif com[0] == b"get_folder_content":
+                    content = dgp_api.get_folder_content(com[1].decode())
+                    os.write(write_fd, content.encode() + b'\0')
             
-            elif com[0] == b"get_file":
-                if dgp_api.get_file(com[1].decode(), com[2].decode()) == "err":
-                    os.write(write_fd, b'err' + b'\0')
-                else:
-                    os.write(write_fd, b'OK' + b'\0')
+                elif com[0] == b"get_file":
+                    if dgp_api.get_file(com[1].decode(), com[2].decode()) == "err":
+                        os.write(write_fd, b'err' + b'\0')
+                    else:
+                        os.write(write_fd, b'OK' + b'\0')
             
-            elif com[0] == b"create_folder":
-                folder_id = dgp_api.create_folder(com[1].decode(), com[2].decode())
-                os.write(write_fd, folder_id.encode() + b'\0')
+                elif com[0] == b"create_folder":
+                    folder_id = dgp_api.create_folder(com[1].decode(), com[2].decode())
+                    os.write(write_fd, folder_id.encode() + b'\0')
             
-            elif com[0] == b"rename_object":
-                is_file = com[1] == b'1'
-                if dgp_api.rename_object(com[2].decode(), com[3].decode(), is_file) == "err":
-                    os.write(write_fd, b'err' + b'\0')
-                else:
-                    os.write(write_fd, b'OK' + b'\0')
+                elif com[0] == b"rename_object":
+                    is_file = com[1] == b'1'
+                    if dgp_api.rename_object(com[2].decode(), com[3].decode(), is_file) == "err":
+                        os.write(write_fd, b'err' + b'\0')
+                    else:
+                        os.write(write_fd, b'OK' + b'\0')
             
-            elif com[0] == b"delete_object":
-                is_file = com[1] == b'1'
-                if dgp_api.delete_object(com[2].decode(), is_file) == "err":
-                    os.write(write_fd, b'err' + b'\0')
-                else:
-                    os.write(write_fd, b'OK' + b'\0')
+                elif com[0] == b"delete_object":
+                    is_file = com[1] == b'1'
+                    if dgp_api.delete_object(com[2].decode(), is_file) == "err":
+                        os.write(write_fd, b'err' + b'\0')
+                    else:
+                        os.write(write_fd, b'OK' + b'\0')
             
-            elif com[0] == b"move_object":
-                is_file = com[1] == b'1'
-                if com[3] == b'':
-                    dest_folder_id = None
-                else:
-                    dest_folder_id = com[3].decode()
+                elif com[0] == b"move_object":
+                    is_file = com[1] == b'1'
+                    if com[3] == b'':
+                        dest_folder_id = None
+                    else:
+                        dest_folder_id = com[3].decode()
                 
-                if dgp_api.move_object(com[2].decode(), dest_folder_id, is_file) == "err":
+                    if dgp_api.move_object(com[2].decode(), dest_folder_id, is_file) == "err":
+                        os.write(write_fd, b'err' + b'\0')
+                    else:
+                        os.write(write_fd, b'OK' + b'\0')
+            
+                elif com[0] == b"upload_file":
+                    if com[1] == b'':
+                        dest_folder_id = None
+                    else:
+                        dest_folder_id = com[1].decode()
+                    file_id = dgp_api.upload_file(dest_folder_id, com[2].decode(), com[3].decode(), com[4].decode())
+                    os.write(write_fd, file_id.encode() + b'\0')
+            
+                else:
+                    print("Unknown command", com[0], "with parameters", buffer[:-1].split(b'\0')[1:])
                     os.write(write_fd, b'err' + b'\0')
-                else:
-                    os.write(write_fd, b'OK' + b'\0')
             
-            elif com[0] == b"upload_file":
-                if com[1] == b'':
-                    dest_folder_id = None
-                else:
-                    dest_folder_id = com[1].decode()
-                file_id = dgp_api.upload_file(dest_folder_id, com[2].decode(), com[3].decode(), com[4].decode())
-                os.write(write_fd, file_id.encode() + b'\0')
-            
-            else:
-                print("Unknown command", com[0], "with parameters", buffer[:-1].split(b'\0')[1:])
+            except Exception as e:
+                print("Unexpected error:", e)
                 os.write(write_fd, b'err' + b'\0')
             
             buffer = read_f.readline()
