@@ -27,11 +27,13 @@
 #ifndef DGP_FUSE_H
 #define DGP_FUSE_H
 
-#define CACHE_PATH "/tmp/.cache-dgp-fuse/"
+/* Private cache directory, created with mkdtemp() at mount time */
+#define CACHE_TEMPLATE "/tmp/.cache-dgp-fuse-XXXXXX"
 
 typedef struct dgp_ctx {
     c_folder *dgp_root;
     char root_loaded;
+    char cache_dir[sizeof(CACHE_TEMPLATE)];
 } dgp_ctx;
 
 #endif
