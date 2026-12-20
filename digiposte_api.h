@@ -15,12 +15,6 @@
 #define CHUNK_SIZE 1024
 #define DGP_API_SUBSYSTEM "/usr/local/bin/DigiposteAPI.py"
 
-typedef struct resp_stuct {
-    char *ptr;
-    size_t response_allocated_size;
-    size_t response_actual_size;
-} resp_stuct;
-
 /*
 Initialize API communication
 Return 0 on success, -1 otherwise

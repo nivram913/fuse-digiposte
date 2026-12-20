@@ -24,7 +24,7 @@ c_folder* add_folder(c_folder *parent, const char *id, const char *name)
         memcpy(new->id, id, 32);
         name_len = strlen(name);
         new->name = malloc((name_len+1) * sizeof(char));
-        if (new == NULL) {
+        if (new->name == NULL) {
             perror("malloc()");
             free(new);
             return NULL;
@@ -73,7 +73,7 @@ c_file* add_file(c_folder *parent, const char *id, const char *name, const size_
     memcpy(new->id, id, 32);
     name_len = strlen(name);
     new->name = malloc((name_len+1) * sizeof(char));
-    if (new == NULL) {
+    if (new->name == NULL) {
         perror("malloc()");
         free(new);
         return NULL;
@@ -149,8 +149,15 @@ int remove_folder(c_folder *folder)
     }
 
     index = find_folder_id(parent, folder->id);
+    if (index == -1) {
+        fputs("remove_folder(): Folder not found in its parent\n", stderr);
+        return -1;
+    }
 
     free(folder->name);
+    free(folder->files);
+    free(folder->folders);
+    free(folder);
 
     for (i=index; i < parent->nb_folders-1; i++)
         parent->folders[i] = parent->folders[i+1];
@@ -258,37 +265,66 @@ int find_folder_id(const c_folder *base, const char *id)
     return -1;
 }
 
+/*
+Detach the pointer at index from a pointer table without freeing the object
+*/
+static void detach(void **table, int *count, const int index)
+{
+    int i;
+
+    for (i=index; i < *count-1; i++)
+        table[i] = table[i+1];
+    (*count)--;
+}
+
 c_file* move_file(c_folder *from, c_folder *to, const int index)
 {
-    c_file *file;
-    int cache_path_len;
+    c_file *file, **file_table;
 
-    file = add_file(to, from->files[index]->id, from->files[index]->name, from->files[index]->size);
-    if (file == NULL) return NULL;
-
-    file->cached = from->files[index]->cached;
-    file->dirty = from->files[index]->dirty;
-    if (file->cached) {
-        cache_path_len = strlen(from->files[index]->cache_path);
-        file->cache_path = malloc(cache_path_len+1);
-        if (file->cache_path == NULL) {
-            perror("malloc()");
-            return NULL;
-        }
-        memcpy(file->cache_path, from->files[index]->cache_path, cache_path_len+1);
+    if (from == NULL || to == NULL || index < 0 || index >= from->nb_files) {
+        fputs("move_file(): invalid arguments\n", stderr);
+        return NULL;
     }
 
-    if (remove_file(from, index) == -1) return NULL;
-    
+    file_table = realloc(to->files, (to->nb_files+1) * sizeof(c_file*));
+    if (file_table == NULL) {
+        perror("realloc()");
+        return NULL;
+    }
+    to->files = file_table;
+
+    file = from->files[index];
+    detach((void**)from->files, &from->nb_files, index);
+    if (from->nb_files == 0) {
+        free(from->files);
+        from->files = NULL;
+    }
+
+    to->files[to->nb_files] = file;
+    to->nb_files++;
+
     return file;
+}
+
+int is_ancestor_or_self(const c_folder *ancestor, const c_folder *folder)
+{
+    while (folder != NULL) {
+        if (folder == ancestor) return 1;
+        folder = folder->parent;
+    }
+    return 0;
 }
 
 c_folder* move_folder(c_folder *folder, c_folder *to)
 {
-    c_folder *new_folder, *parent, **folder_table;
-    int index, i;
+    c_folder *parent, **folder_table;
+    int index;
 
     parent = folder->parent;
+    if (parent == NULL || to == NULL || is_ancestor_or_self(folder, to)) {
+        fputs("move_folder(): Cannot move root or move a folder into itself\n", stderr);
+        return NULL;
+    }
 
     index = find_folder_id(parent, folder->id);
     if (index == -1) {
@@ -296,43 +332,22 @@ c_folder* move_folder(c_folder *folder, c_folder *to)
         return NULL;
     }
 
-    new_folder = add_folder(to, folder->id, folder->name);
-    if (new_folder == NULL) return NULL;
-
-    new_folder->files_loaded = folder->files_loaded;
-    new_folder->nb_files = folder->nb_files;
-    new_folder->nb_folders = folder->nb_folders;
-
-    new_folder->files = malloc(new_folder->nb_files * sizeof(c_file*));
-    if (new_folder->files == NULL) {
-        perror("malloc()");
-        return NULL;
-    }
-    new_folder->folders = malloc(new_folder->nb_folders * sizeof(c_folder*));
-    if (new_folder->folders == NULL) {
-        perror("malloc()");
-        return NULL;
-    }
-
-    memcpy(new_folder->files, folder->files, new_folder->nb_files*sizeof(c_file*));
-    for (i=0; i<new_folder->nb_folders; i++) {
-        new_folder->folders[i] = folder->folders[i];
-        new_folder->folders[i]->parent = new_folder;
-    }
-
-    free(folder->name);
-    for (i=index; i < parent->nb_folders-1; i++)
-        parent->folders[i] = parent->folders[i+1];
-    
-    parent->nb_folders--;
-    folder_table = realloc(parent->folders, parent->nb_folders*sizeof(c_folder*));
-    if (folder_table == NULL && parent->nb_folders != 0) {
+    folder_table = realloc(to->folders, (to->nb_folders+1) * sizeof(c_folder*));
+    if (folder_table == NULL) {
         perror("realloc()");
         return NULL;
     }
+    to->folders = folder_table;
 
-    if (parent->nb_folders == 0) parent->folders = NULL;
-    else parent->folders = folder_table;
+    detach((void**)parent->folders, &parent->nb_folders, index);
+    if (parent->nb_folders == 0) {
+        free(parent->folders);
+        parent->folders = NULL;
+    }
 
-    return new_folder;
+    to->folders[to->nb_folders] = folder;
+    to->nb_folders++;
+    folder->parent = to;
+
+    return folder;
 }
