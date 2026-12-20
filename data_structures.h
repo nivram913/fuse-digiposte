@@ -102,14 +102,22 @@ int find_folder_id(const c_folder *base, const char *id);
 
 /*
 Move the file at index from a folder to another
-Return -1 on error, 0 otherwise
+The file object is kept, only its parent changes
+Return a pointer to the file, NULL on error
 */
 c_file* move_file(c_folder *from, c_folder *to, const int index);
 
 /*
 Move the folder to another folder
-Return -1 on error, 0 otherwise
+The folder object is kept, only its parent changes
+Fails if "to" is the folder itself or one of its descendants
+Return a pointer to the folder, NULL on error
 */
 c_folder* move_folder(c_folder *folder, c_folder *to);
+
+/*
+Return 1 if "ancestor" is "folder" or one of its ancestors, 0 otherwise
+*/
+int is_ancestor_or_self(const c_folder *ancestor, const c_folder *folder);
 
 #endif
